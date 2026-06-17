@@ -26,6 +26,6 @@ Frontend:
 - JavaScript
 
 Document Processing:
-- PyMuPDF
+- pdfplumber
 - python-docx
 - Tesseract OCR
