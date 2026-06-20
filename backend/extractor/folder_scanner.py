@@ -2,6 +2,7 @@ import os
 from extractor.detect import is_allowed, detect_file_type, extract_text
 from extractor.field_parser import parse_fields, count_extracted_fields
 from validator import validate_extraction
+from datetime import datetime
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".jpg", ".jpeg", ".png"}
 
@@ -142,4 +143,33 @@ def process_case_folder(case_name: str, case_path: str) -> dict:
         "error_flag": error_flag,
         "error_reason": error_reason,
         "file_records": file_records,  # ← NEW
+    }
+
+def get_folder_fingerprint(case_path: str) -> dict:
+    """
+    Compute a fingerprint of a case folder's contents:
+    file count + latest modification time across all relevant files
+    (root level docs + photos/ subfolder images).
+    """
+    files = collect_files(case_path)
+
+    file_count = len(files)
+    latest_mtime = None
+
+    for f in files:
+        try:
+            mtime = os.path.getmtime(f["file_path"])
+            if latest_mtime is None or mtime > latest_mtime:
+                latest_mtime = mtime
+        except OSError:
+            continue
+
+    last_modified = (
+        datetime.fromtimestamp(latest_mtime).replace(microsecond=0)
+        if latest_mtime else None
+    )
+
+    return {
+        "file_count": file_count,
+        "last_modified": last_modified
     }

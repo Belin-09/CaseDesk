@@ -106,6 +106,37 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
   }
 });
 
+// ── Export PDF ───────────────────────────────────────────────────────────
+
+document.getElementById("exportBtn").addEventListener("click", async () => {
+  const exportBtn = document.getElementById("exportBtn");
+  exportBtn.disabled = true;
+  exportBtn.textContent = "Generating...";
+
+  try {
+    const response = await apiFetch(`/export/${caseId}`);
+    if (!response || !response.ok) {
+      throw new Error("Failed to generate PDF");
+    }
+
+    const blob = await response.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `case_${caseId}_report.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    exportBtn.disabled = false;
+    exportBtn.textContent = "📄 Export PDF";
+  }
+});
+
 // ── Delete ───────────────────────────────────────────────────────────────
 
 document.getElementById("deleteBtn").addEventListener("click", async () => {

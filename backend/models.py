@@ -45,6 +45,9 @@ class Case(Base):
     case_name     = Column(String(255), nullable=True, index=True)
     source_folder = Column(String(500), nullable=True, index=True)
 
+    file_count    = Column(Integer, nullable=True)
+    last_modified = Column(DateTime, nullable=True)
+
 
 class CaseFile(Base):
     __tablename__ = "case_files"

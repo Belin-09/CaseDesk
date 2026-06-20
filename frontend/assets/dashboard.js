@@ -253,6 +253,7 @@ confirmScanBtn.addEventListener("click", async () => {
 
     document.getElementById("scanProcessed").textContent = data.processed;
     document.getElementById("scanSkipped").textContent = data.skipped;
+    document.getElementById("scanReprocessed").textContent = data.reprocessed;
     document.getElementById("scanFailed").textContent = data.failed;
 
     scanItemList.innerHTML = data.cases.map(c => `

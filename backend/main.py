@@ -11,6 +11,11 @@ from routers import review as review_router
 
 from fastapi.middleware.cors import CORSMiddleware
 
+from routers import analytics as analytics_router
+
+from routers import export as export_router
+
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -28,6 +33,10 @@ app.include_router(cases_router.router)
 app.include_router(auth_router.router)
 app.include_router(upload_router.router)
 app.include_router(review_router.router)
+app.include_router(analytics_router.router)
+app.include_router(export_router.router)
+
+
 
 @app.get("/")
 def root():

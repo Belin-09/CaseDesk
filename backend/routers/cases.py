@@ -7,6 +7,8 @@ from models import Case, CaseFile, AuditLog
 from auth import get_current_user
 from pydantic import BaseModel
 from datetime import datetime
+from collections import defaultdict
+
 
 router = APIRouter(prefix="/cases", tags=["Cases"])
 
@@ -100,6 +102,34 @@ def list_cases(
         ]
     }
 
+@router.get("/timeline/all")
+def get_timeline(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user)
+):
+    cases = db.query(Case).order_by(Case.created_at.desc()).all()
+
+    grouped = defaultdict(list)
+    for c in cases:
+        date_key = c.created_at.strftime("%Y-%m-%d") if c.created_at else "Unknown"
+        grouped[date_key].append({
+            "id": c.id,
+            "case_name": c.case_name,
+            "file_name": c.file_name,
+            "officer": c.officer,
+            "location": c.location,
+            "incident_type": c.incident_type,
+            "status": c.status,
+            "error_flag": c.error_flag,
+            "created_at": c.created_at,
+        })
+
+    timeline = [
+        {"date": date, "cases": items}
+        for date, items in sorted(grouped.items(), reverse=True)
+    ]
+
+    return {"timeline": timeline, "total": len(cases)}
 
 # ── GET /cases/{id} — single case detail ──────────────────────────────────
 

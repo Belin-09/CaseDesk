@@ -8,9 +8,9 @@ from auth import get_current_user
 from extractor.detect import detect_file_type, is_allowed, extract_text
 from extractor.field_parser import parse_fields, count_extracted_fields
 from validator import validate_extraction
-from extractor.folder_scanner import get_case_folders, process_case_folder
+from extractor.folder_scanner import get_case_folders, process_case_folder, get_folder_fingerprint
 from pydantic import BaseModel
-
+from datetime import datetime
 
 router = APIRouter(prefix="/upload", tags=["Upload"])
 
@@ -158,6 +158,7 @@ def scan_folder(
     results = {
         "total_found": len(case_folders),
         "processed": 0,
+        "reprocessed": 0,
         "skipped": 0,
         "failed": 0,
         "cases": []
@@ -167,18 +168,93 @@ def scan_folder(
         case_name = folder["case_name"]
         case_path = folder["case_path"]
 
-        # Skip if already in DB
-        existing = db.query(Case).filter(Case.source_folder == case_path).first()
-        if existing:
-            results["skipped"] += 1
-            results["cases"].append({
-                "case_name": case_name,
-                "status": "skipped",
-                "reason": "Already processed"
-            })
-            continue
+        fingerprint = get_folder_fingerprint(case_path)
 
-        # Process
+        existing = db.query(Case).filter(Case.source_folder == case_path).first()
+
+        if existing:
+            print(f"DB last_modified: {existing.last_modified}")
+            print(f"Fresh last_modified: {fingerprint['last_modified']}")
+            print(f"DB file_count: {existing.file_count}")
+            print(f"Fresh file_count: {fingerprint['file_count']}")
+            unchanged = (
+                existing.file_count == fingerprint["file_count"]
+                and existing.last_modified == fingerprint["last_modified"]
+            )
+            if unchanged:
+                results["skipped"] += 1
+                results["cases"].append({
+                    "case_name": case_name,
+                    "status": "skipped",
+                    "reason": "No changes detected"
+                })
+                continue
+            else:
+                # Folder changed — reprocess and UPDATE existing case
+                try:
+                    data = process_case_folder(case_name, case_path)
+
+                    existing.file_name = data["file_name"]
+                    existing.raw_text = data["raw_text"]
+                    existing.officer = data["officer"]
+                    existing.date = data["date"]
+                    existing.location = data["location"]
+                    existing.incident_type = data["incident_type"]
+                    existing.complainant = data["complainant"]
+                    existing.suspect = data["suspect"]
+                    existing.evidence = data["evidence"]
+                    existing.notes = data["notes"]
+                    existing.error_flag = data["error_flag"]
+                    existing.error_reason = data["error_reason"]
+                    existing.file_count = fingerprint["file_count"]
+                    existing.last_modified = fingerprint["last_modified"]
+                    existing.updated_at = datetime.utcnow()
+
+                    # Replace old per-file records with fresh ones
+                    db.query(CaseFile).filter(CaseFile.case_id == existing.id).delete()
+                    for fr in data["file_records"]:
+                        case_file = CaseFile(
+                            case_id=existing.id,
+                            file_name=fr["file_name"],
+                            file_path=fr["file_path"],
+                            file_type=fr["file_type"],
+                            raw_text=fr["raw_text"],
+                            ocr_confidence=fr["ocr_confidence"],
+                            extraction_error=fr["extraction_error"],
+                        )
+                        db.add(case_file)
+
+                    db.commit()
+
+                    log = AuditLog(
+                        username=current_user.username,
+                        action="REPROCESSED_FOLDER",
+                        case_id=existing.id,
+                        details=f"Reprocessed {case_name} due to folder changes"
+                    )
+                    db.add(log)
+                    db.commit()
+
+                    results["reprocessed"] += 1
+                    results["cases"].append({
+                        "case_name": case_name,
+                        "case_id": existing.id,
+                        "status": "reprocessed",
+                        "fields_extracted": data["fields_extracted"],
+                        "error_flag": data["error_flag"],
+                        "error_reason": data["error_reason"],
+                    })
+
+                except Exception as e:
+                    results["failed"] += 1
+                    results["cases"].append({
+                        "case_name": case_name,
+                        "status": "failed",
+                        "reason": str(e)
+                    })
+                continue
+
+        # New folder — process normally
         try:
             data = process_case_folder(case_name, case_path)
 
@@ -200,12 +276,13 @@ def scan_folder(
                 status="open",
                 error_flag=data["error_flag"],
                 error_reason=data["error_reason"],
+                file_count=fingerprint["file_count"],
+                last_modified=fingerprint["last_modified"],
             )
             db.add(case)
             db.commit()
             db.refresh(case)
 
-            # Save per-file records
             for fr in data["file_records"]:
                 case_file = CaseFile(
                     case_id=case.id,
@@ -219,7 +296,6 @@ def scan_folder(
                 db.add(case_file)
             db.commit()
 
-            # Audit log
             log = AuditLog(
                 username=current_user.username,
                 action="SCANNED_FOLDER",
@@ -246,5 +322,4 @@ def scan_folder(
                 "status": "failed",
                 "reason": str(e)
             })
-
     return results
