@@ -1,8 +1,9 @@
 import os
 import uuid
-from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
+import threading
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.orm import Session
-from database import get_db
+from database import get_db, SessionLocal
 from models import Case, AuditLog, CaseFile
 from auth import get_current_user
 from extractor.detect import detect_file_type, is_allowed, extract_text
@@ -19,8 +20,33 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20MB
 
+
 class ScanFolderRequest(BaseModel):
     root_path: str
+
+
+# ── In-memory scan state (single-process dev setup) ─────────────────────────
+
+scan_state = {
+    "active": False,
+    "scan_id": None,
+    "total": 0,
+    "processed": 0,
+    "skipped": 0,
+    "reprocessed": 0,
+    "failed": 0,
+    "current_case": None,
+    "status": "idle",   # idle | running | completed | failed
+    "started_at": None,
+    "finished_at": None,
+    "cases": [],
+    "error": None,
+}
+
+scan_lock = threading.Lock()
+
+
+# ── Manual single-file upload (unchanged — for testing/demos) ───────────────
 
 @router.post("/")
 async def upload_file(
@@ -136,62 +162,49 @@ async def upload_file(
         }
     }
 
-@router.post("/scan-folder")
-def scan_folder(
-    payload: ScanFolderRequest,
-    db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
-):
-    root_path = payload.root_path
-    if not root_path:
-        raise HTTPException(status_code=400, detail="root_path is required")
 
-    if not os.path.exists(root_path):
-        raise HTTPException(status_code=400, detail=f"Path does not exist: {root_path}")
+# ── Background scan worker ───────────────────────────────────────────────────
 
-    # Get all case folders
+def run_folder_scan(root_path: str, username: str, scan_id: str):
+    """
+    Runs in the background via BackgroundTasks. Creates its own DB session
+    since the request-scoped session is gone by the time this executes.
+    """
+    db = SessionLocal()
+
     try:
         case_folders = get_case_folders(root_path)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
-    results = {
-        "total_found": len(case_folders),
-        "processed": 0,
-        "reprocessed": 0,
-        "skipped": 0,
-        "failed": 0,
-        "cases": []
-    }
+        with scan_lock:
+            scan_state["total"] = len(case_folders)
 
-    for folder in case_folders:
-        case_name = folder["case_name"]
-        case_path = folder["case_path"]
+        for folder in case_folders:
+            case_name = folder["case_name"]
+            case_path = folder["case_path"]
 
-        fingerprint = get_folder_fingerprint(case_path)
+            with scan_lock:
+                scan_state["current_case"] = case_name
 
-        existing = db.query(Case).filter(Case.source_folder == case_path).first()
+            fingerprint = get_folder_fingerprint(case_path)
+            existing = db.query(Case).filter(Case.source_folder == case_path).first()
 
-        if existing:
-            print(f"DB last_modified: {existing.last_modified}")
-            print(f"Fresh last_modified: {fingerprint['last_modified']}")
-            print(f"DB file_count: {existing.file_count}")
-            print(f"Fresh file_count: {fingerprint['file_count']}")
-            unchanged = (
-                existing.file_count == fingerprint["file_count"]
-                and existing.last_modified == fingerprint["last_modified"]
-            )
-            if unchanged:
-                results["skipped"] += 1
-                results["cases"].append({
-                    "case_name": case_name,
-                    "status": "skipped",
-                    "reason": "No changes detected"
-                })
-                continue
-            else:
-                # Folder changed — reprocess and UPDATE existing case
-                try:
+            try:
+                if existing:
+                    unchanged = (
+                        existing.file_count == fingerprint["file_count"]
+                        and existing.last_modified == fingerprint["last_modified"]
+                    )
+                    if unchanged:
+                        with scan_lock:
+                            scan_state["skipped"] += 1
+                            scan_state["cases"].append({
+                                "case_name": case_name,
+                                "status": "skipped",
+                                "reason": "No changes detected"
+                            })
+                        continue
+
+                    # Folder changed — reprocess and UPDATE existing case
                     data = process_case_folder(case_name, case_path)
 
                     existing.file_name = data["file_name"]
@@ -213,7 +226,7 @@ def scan_folder(
                     # Replace old per-file records with fresh ones
                     db.query(CaseFile).filter(CaseFile.case_id == existing.id).delete()
                     for fr in data["file_records"]:
-                        case_file = CaseFile(
+                        db.add(CaseFile(
                             case_id=existing.id,
                             file_name=fr["file_name"],
                             file_path=fr["file_path"],
@@ -221,105 +234,164 @@ def scan_folder(
                             raw_text=fr["raw_text"],
                             ocr_confidence=fr["ocr_confidence"],
                             extraction_error=fr["extraction_error"],
-                        )
-                        db.add(case_file)
-
+                        ))
                     db.commit()
 
-                    log = AuditLog(
-                        username=current_user.username,
+                    db.add(AuditLog(
+                        username=username,
                         action="REPROCESSED_FOLDER",
                         case_id=existing.id,
-                        details=f"Reprocessed {case_name} due to folder changes"
-                    )
-                    db.add(log)
+                        details=f"Reprocessed {case_name} (background scan)"
+                    ))
                     db.commit()
 
-                    results["reprocessed"] += 1
-                    results["cases"].append({
-                        "case_name": case_name,
-                        "case_id": existing.id,
-                        "status": "reprocessed",
-                        "fields_extracted": data["fields_extracted"],
-                        "error_flag": data["error_flag"],
-                        "error_reason": data["error_reason"],
-                    })
+                    with scan_lock:
+                        scan_state["reprocessed"] += 1
+                        scan_state["cases"].append({
+                            "case_name": case_name,
+                            "case_id": existing.id,
+                            "status": "reprocessed",
+                            "fields_extracted": data["fields_extracted"],
+                            "error_flag": data["error_flag"],
+                            "error_reason": data["error_reason"],
+                        })
 
-                except Exception as e:
-                    results["failed"] += 1
-                    results["cases"].append({
+                else:
+                    # New case folder
+                    data = process_case_folder(case_name, case_path)
+
+                    case = Case(
+                        case_name=data["case_name"],
+                        source_folder=data["source_folder"],
+                        file_name=data["file_name"],
+                        file_path=data["file_path"],
+                        uploaded_by=username,
+                        raw_text=data["raw_text"],
+                        officer=data["officer"],
+                        date=data["date"],
+                        location=data["location"],
+                        incident_type=data["incident_type"],
+                        complainant=data["complainant"],
+                        suspect=data["suspect"],
+                        evidence=data["evidence"],
+                        notes=data["notes"],
+                        status="open",
+                        error_flag=data["error_flag"],
+                        error_reason=data["error_reason"],
+                        file_count=fingerprint["file_count"],
+                        last_modified=fingerprint["last_modified"],
+                    )
+                    db.add(case)
+                    db.commit()
+                    db.refresh(case)
+
+                    for fr in data["file_records"]:
+                        db.add(CaseFile(
+                            case_id=case.id,
+                            file_name=fr["file_name"],
+                            file_path=fr["file_path"],
+                            file_type=fr["file_type"],
+                            raw_text=fr["raw_text"],
+                            ocr_confidence=fr["ocr_confidence"],
+                            extraction_error=fr["extraction_error"],
+                        ))
+                    db.commit()
+
+                    db.add(AuditLog(
+                        username=username,
+                        action="SCANNED_FOLDER",
+                        case_id=case.id,
+                        details=f"Scanned {case_name} (background scan)"
+                    ))
+                    db.commit()
+
+                    with scan_lock:
+                        scan_state["processed"] += 1
+                        scan_state["cases"].append({
+                            "case_name": case_name,
+                            "case_id": case.id,
+                            "status": "processed",
+                            "fields_extracted": data["fields_extracted"],
+                            "error_flag": data["error_flag"],
+                            "error_reason": data["error_reason"],
+                        })
+
+            except Exception as e:
+                db.rollback()
+                with scan_lock:
+                    scan_state["failed"] += 1
+                    scan_state["cases"].append({
                         "case_name": case_name,
                         "status": "failed",
                         "reason": str(e)
                     })
-                continue
 
-        # New folder — process normally
-        try:
-            data = process_case_folder(case_name, case_path)
+        with scan_lock:
+            scan_state["status"] = "completed"
+            scan_state["active"] = False
+            scan_state["current_case"] = None
+            scan_state["finished_at"] = datetime.utcnow().isoformat()
 
-            case = Case(
-                case_name=data["case_name"],
-                source_folder=data["source_folder"],
-                file_name=data["file_name"],
-                file_path=data["file_path"],
-                uploaded_by=current_user.username,
-                raw_text=data["raw_text"],
-                officer=data["officer"],
-                date=data["date"],
-                location=data["location"],
-                incident_type=data["incident_type"],
-                complainant=data["complainant"],
-                suspect=data["suspect"],
-                evidence=data["evidence"],
-                notes=data["notes"],
-                status="open",
-                error_flag=data["error_flag"],
-                error_reason=data["error_reason"],
-                file_count=fingerprint["file_count"],
-                last_modified=fingerprint["last_modified"],
+    except Exception as e:
+        with scan_lock:
+            scan_state["status"] = "failed"
+            scan_state["active"] = False
+            scan_state["error"] = str(e)
+            scan_state["finished_at"] = datetime.utcnow().isoformat()
+    finally:
+        db.close()
+
+
+# ── Scan-folder endpoint — starts background job, returns immediately ───────
+
+@router.post("/scan-folder")
+def scan_folder(
+    payload: ScanFolderRequest,
+    background_tasks: BackgroundTasks,
+    current_user=Depends(get_current_user)
+):
+    root_path = payload.root_path
+    if not root_path:
+        raise HTTPException(status_code=400, detail="root_path is required")
+
+    if not os.path.exists(root_path):
+        raise HTTPException(status_code=400, detail=f"Path does not exist: {root_path}")
+
+    with scan_lock:
+        if scan_state["active"]:
+            raise HTTPException(
+                status_code=409,
+                detail="A scan is already in progress. Please wait for it to finish."
             )
-            db.add(case)
-            db.commit()
-            db.refresh(case)
 
-            for fr in data["file_records"]:
-                case_file = CaseFile(
-                    case_id=case.id,
-                    file_name=fr["file_name"],
-                    file_path=fr["file_path"],
-                    file_type=fr["file_type"],
-                    raw_text=fr["raw_text"],
-                    ocr_confidence=fr["ocr_confidence"],
-                    extraction_error=fr["extraction_error"],
-                )
-                db.add(case_file)
-            db.commit()
+        scan_id = str(uuid.uuid4())
+        scan_state.update({
+            "active": True,
+            "scan_id": scan_id,
+            "total": 0,
+            "processed": 0,
+            "skipped": 0,
+            "reprocessed": 0,
+            "failed": 0,
+            "current_case": None,
+            "status": "running",
+            "started_at": datetime.utcnow().isoformat(),
+            "finished_at": None,
+            "cases": [],
+            "error": None,
+        })
 
-            log = AuditLog(
-                username=current_user.username,
-                action="SCANNED_FOLDER",
-                case_id=case.id,
-                details=f"Scanned {case_name}"
-            )
-            db.add(log)
-            db.commit()
+    background_tasks.add_task(run_folder_scan, root_path, current_user.username, scan_id)
 
-            results["processed"] += 1
-            results["cases"].append({
-                "case_name": case_name,
-                "case_id": case.id,
-                "status": "processed",
-                "fields_extracted": data["fields_extracted"],
-                "error_flag": data["error_flag"],
-                "error_reason": data["error_reason"],
-            })
+    return {
+        "message": "Scan started",
+        "scan_id": scan_id
+    }
 
-        except Exception as e:
-            results["failed"] += 1
-            results["cases"].append({
-                "case_name": case_name,
-                "status": "failed",
-                "reason": str(e)
-            })
-    return results
+
+# ── Poll scan progress ────────────────────────────────────────────────────
+
+@router.get("/scan-status")
+def get_scan_status(current_user=Depends(get_current_user)):
+    with scan_lock:
+        return dict(scan_state)

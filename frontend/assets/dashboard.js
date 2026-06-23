@@ -237,7 +237,7 @@ confirmScanBtn.addEventListener("click", async () => {
   }
 
   confirmScanBtn.disabled = true;
-  confirmScanBtn.textContent = "Scanning...";
+  confirmScanBtn.textContent = "Starting...";
   scanStatus.classList.remove("show", "success", "error");
   scanResults.style.display = "none";
 
@@ -249,30 +249,75 @@ confirmScanBtn.addEventListener("click", async () => {
     });
 
     const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Scan failed");
+    if (!response.ok) throw new Error(data.detail || "Failed to start scan");
 
-    document.getElementById("scanProcessed").textContent = data.processed;
-    document.getElementById("scanSkipped").textContent = data.skipped;
-    document.getElementById("scanReprocessed").textContent = data.reprocessed;
-    document.getElementById("scanFailed").textContent = data.failed;
-
-    scanItemList.innerHTML = data.cases.map(c => `
-      <div class="scan-item">
-        <span>${escapeHtml(c.case_name)}</span>
-        <span class="scan-item-status ${c.status}">${c.status.toUpperCase()}</span>
-      </div>
-    `).join("");
-
-    scanResults.style.display = "block";
-    showScanStatus(`Scan complete. ${data.total_found} folder(s) found.`, "success");
+    showScanStatus("Scan running in background...", "success");
+    pollScanStatus();
 
   } catch (err) {
     showScanStatus(err.message, "error");
-  } finally {
     confirmScanBtn.disabled = false;
     confirmScanBtn.textContent = "Scan";
   }
 });
+
+let pollInterval = null;
+
+async function pollScanStatus() {
+  if (pollInterval) clearInterval(pollInterval);
+
+  const poll = async () => {
+    const response = await apiFetch("/upload/scan-status");
+    if (!response) return;
+
+    const state = await response.json();
+
+    document.getElementById("scanProcessed").textContent = state.processed;
+    document.getElementById("scanSkipped").textContent = state.skipped;
+    document.getElementById("scanReprocessed").textContent = state.reprocessed;
+    document.getElementById("scanFailed").textContent = state.failed;
+
+    const progressText = state.total > 0
+      ? `Processed ${state.processed + state.skipped + state.reprocessed + state.failed} of ${state.total}${state.current_case ? ` — currently: ${state.current_case}` : ''}`
+      : "Scanning...";
+
+    showScanStatus(progressText, "success");
+
+    scanItemList.innerHTML = (state.cases || []).map(c => `
+      <div class="scan-item">
+        <span>${escapeHtml(c.case_name)}</span>
+        <span class="scan-item-status ${c.status}">
+          ${c.status.toUpperCase()}
+        </span>
+      </div>
+    `).join("");
+
+    scanResults.style.display = "block";
+
+    if (state.status === "completed" || state.status === "failed") {
+      clearInterval(pollInterval);
+
+      confirmScanBtn.disabled = false;
+      confirmScanBtn.textContent = "Scan";
+
+      if (state.status === "completed") {
+        showScanStatus(
+          `Scan complete. ${state.processed} processed, ${state.reprocessed} reprocessed, ${state.skipped} skipped, ${state.failed} failed.`,
+          "success"
+        );
+        loadCases();
+      } else {
+        showScanStatus(`Scan failed: ${state.error}`, "error");
+      }
+    }
+  };
+
+  // Run immediately
+  await poll();
+
+  // Then every 2 seconds
+  pollInterval = setInterval(poll, 2000);
+}
 
 function showScanStatus(message, type) {
   scanStatus.textContent = message;

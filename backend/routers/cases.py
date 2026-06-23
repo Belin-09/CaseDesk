@@ -8,6 +8,9 @@ from auth import get_current_user
 from pydantic import BaseModel
 from datetime import datetime
 from collections import defaultdict
+from sqlalchemy import text
+import re
+from sqlalchemy import bindparam
 
 
 router = APIRouter(prefix="/cases", tags=["Cases"])
@@ -46,15 +49,20 @@ def list_cases(
 
     # Search across multiple fields
     if search:
-        query = query.filter(
-            or_(
-                Case.officer.ilike(f"%{search}%"),
-                Case.location.ilike(f"%{search}%"),
-                Case.complainant.ilike(f"%{search}%"),
-                Case.case_name.ilike(f"%{search}%"),
-                Case.suspect.ilike(f"%{search}%"),
-            )
-        )
+        search_term = search.strip()
+        # Strip boolean-mode special characters to avoid unexpected query behavior
+        sanitized = re.sub(r'[+\-><()~*"@]', ' ', search_term).strip()
+        boolean_search = f"{sanitized}*" if sanitized else sanitized
+
+        if boolean_search:
+            query = query.filter(
+                or_(
+                    text("MATCH(officer, location, complainant, suspect, case_name, raw_text) "
+                        "AGAINST (:search IN BOOLEAN MODE)"),
+                    Case.incident_type.ilike(f"%{search}%"),
+                    Case.notes.ilike(f"%{search}%"),
+                )
+            ).params(search=boolean_search)
 
     # Filters
     if status:

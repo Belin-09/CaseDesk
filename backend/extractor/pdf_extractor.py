@@ -25,16 +25,12 @@ def extract_from_digital_pdf(file_path: str) -> tuple[str, None]:
 
 
 def extract_from_scanned_pdf(file_path: str) -> tuple[str, float]:
-    """Extract text from a scanned PDF using pdf2image + tesseract."""
+    """Extract text from a scanned PDF using pdf2image + tesseract — single OCR pass per page."""
     text = ""
     confidences = []
 
     try:
-         images = convert_from_path(
-        file_path,
-        dpi=300,
-        poppler_path=POPPLER_PATH
-        )
+        images = convert_from_path(file_path, dpi=300, poppler_path=POPPLER_PATH)
     except Exception as e:
         raise RuntimeError(f"pdf2image failed: {str(e)}")
 
@@ -44,12 +40,15 @@ def extract_from_scanned_pdf(file_path: str) -> tuple[str, float]:
                 image,
                 output_type=pytesseract.Output.DICT
             )
-            page_text = pytesseract.image_to_string(image)
+
+            # Reconstruct page text from the same OCR pass —
+            # avoids a second Tesseract call via image_to_string()
+            words = [w for w in data["text"] if w.strip()]
+            page_text = " ".join(words)
             text += page_text + "\n"
 
-            # Collect confidence scores (ignore -1 values)
             page_confidences = [
-                float(c) for c in data["conf"] if str(c) != "-1"
+                int(c) for c in data["conf"] if str(c) != "-1"
             ]
             confidences.extend(page_confidences)
 

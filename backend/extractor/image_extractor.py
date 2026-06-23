@@ -8,7 +8,7 @@ pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tessera
 
 
 def extract_from_image(file_path: str) -> tuple[str, float]:
-    """Extract text from an image file using pytesseract."""
+    """Extract text from an image file using pytesseract — single OCR pass."""
     try:
         image = Image.open(file_path)
 
@@ -16,10 +16,14 @@ def extract_from_image(file_path: str) -> tuple[str, float]:
             image,
             output_type=pytesseract.Output.DICT
         )
-        text = pytesseract.image_to_string(image)
+
+        # Reconstruct text from the same OCR pass instead of calling
+        # image_to_string() separately — avoids running Tesseract twice.
+        words = [w for w in data["text"] if w.strip()]
+        text = " ".join(words)
 
         confidences = [
-            float(c) for c in data["conf"] if str(c) != "-1"
+            int(c) for c in data["conf"] if str(c) != "-1"
         ]
         avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
